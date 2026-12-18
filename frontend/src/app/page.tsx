@@ -237,11 +237,15 @@ export default function Home() {
         frequencyHz={frequencyHz}
         wsStatus={wsStatus}
         alertsCount={alertsCount}
+        affectedComponents={telemetry?.affected_components || []}
+        gridStatus={telemetry?.grid_status || "NORMAL"}
+        activeGridName={gridState?.name || "PULSEiQ Regional Power Pool"}
         backendOnline={!apiError}
         isConnected={isConnected}
         onTabChange={(tab) => setActiveTab(tab)}
         onRunSimulation={handleRunSimulation}
         onWhatIfScenario={handleWhatIfScenario}
+        onRefreshData={fetchDashboardData}
       />
 
       {/* Main Content Container */}
@@ -294,6 +298,10 @@ export default function Home() {
             isSimulating={simulating}
             onSimulate={handleRunSimulation}
             activeGridId={gridState?.grid_id || "reference_demo_grid"}
+            activeGridName={gridState?.name || "50-BUS REGIONAL POWER POOL"}
+            gridSummary={gridState?.summary}
+            gridNodes={gridState?.nodes}
+            telemetry={telemetry}
             onGridActivated={fetchDashboardData}
           />
         )}

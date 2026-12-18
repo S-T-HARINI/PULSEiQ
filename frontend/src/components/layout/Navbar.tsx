@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import {
   Zap,
   Bell,
@@ -12,6 +12,9 @@ import {
   Network,
   Settings,
   Radio,
+  RefreshCw,
+  CheckCircle2,
+  AlertTriangle,
 } from "lucide-react";
 
 interface NavbarProps {
@@ -19,11 +22,15 @@ interface NavbarProps {
   frequencyHz?: number | null;
   wsStatus?: "connected" | "connecting" | "disconnected" | "error";
   alertsCount?: number;
+  affectedComponents?: string[];
+  gridStatus?: string;
+  activeGridName?: string;
   backendOnline?: boolean;
   isConnected?: boolean;
   onTabChange?: (tab: string) => void;
   onRunSimulation?: () => void;
   onWhatIfScenario?: () => void;
+  onRefreshData?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -31,12 +38,18 @@ export const Navbar: React.FC<NavbarProps> = ({
   frequencyHz = 50.02,
   wsStatus = "connected",
   alertsCount = 0,
+  affectedComponents = [],
+  gridStatus = "NORMAL",
+  activeGridName = "PULSEiQ Regional Power Pool",
   backendOnline = true,
   isConnected,
   onTabChange,
   onRunSimulation,
   onWhatIfScenario,
+  onRefreshData,
 }) => {
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const isOnline = isConnected !== undefined ? isConnected : wsStatus === "connected";
 
   const navItems = [
@@ -156,29 +169,127 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
 
             {/* Alerts Indicator */}
-            <button
-              className="relative p-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-all cursor-pointer"
-              title={`System Alerts: ${alertsCount} Active`}
-            >
-              <Bell className="w-4 h-4" />
-              {alertsCount > 0 && (
-                <span className="absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-amber-500 text-slate-950 text-[9px] font-mono font-bold shadow-xs">
-                  {alertsCount}
-                </span>
+            <div className="relative">
+              <button
+                onClick={() => {
+                  setAlertsOpen((prev) => !prev);
+                  setSettingsOpen(false);
+                }}
+                className="relative p-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-all cursor-pointer"
+                title={`System Alerts: ${alertsCount} Active`}
+                aria-expanded={alertsOpen}
+                aria-label="Toggle Active Alerts Panel"
+              >
+                <Bell className="w-4 h-4" />
+                {alertsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-amber-500 text-slate-950 text-[9px] font-mono font-bold shadow-xs">
+                    {alertsCount}
+                  </span>
+                )}
+              </button>
+
+              {alertsOpen && (
+                <div className="absolute right-0 mt-2 w-80 rounded-xl border border-slate-800 bg-[#090d16]/95 p-4 shadow-2xl backdrop-blur-xl font-mono text-xs space-y-3 z-50">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="font-bold text-slate-200">SCADA ALERT FEED</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        alertsCount > 0
+                          ? "bg-amber-950/60 text-amber-400 border border-amber-500/30"
+                          : "bg-emerald-950/60 text-emerald-400 border border-emerald-500/30"
+                      }`}
+                    >
+                      {gridStatus}
+                    </span>
+                  </div>
+
+                  {affectedComponents.length > 0 ? (
+                    <div className="space-y-2 max-h-48 overflow-y-auto">
+                      {affectedComponents.map((comp) => (
+                        <div
+                          key={comp}
+                          className="p-2 rounded-lg bg-amber-950/30 border border-amber-500/30 text-amber-200 flex items-center gap-2"
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span className="truncate">{comp}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 text-emerald-300 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>All monitored corridors operating nominally.</span>
+                    </div>
+                  )}
+
+                  <button
+                    onClick={() => {
+                      setAlertsOpen(false);
+                      handleNavClick("risk-analysis");
+                    }}
+                    className="w-full py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold transition-colors cursor-pointer"
+                  >
+                    OPEN RISK SCREENING
+                  </button>
+                </div>
               )}
-            </button>
+            </div>
 
             {/* Profile / Settings */}
-            <div className="flex items-center gap-2 pl-2 border-l border-slate-800">
+            <div className="relative flex items-center gap-2 pl-2 border-l border-slate-800">
               <button
+                onClick={() => {
+                  setSettingsOpen((prev) => !prev);
+                  setAlertsOpen(false);
+                }}
                 className="p-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-200 transition-all cursor-pointer"
                 title="Control Room Settings"
+                aria-expanded={settingsOpen}
+                aria-label="Toggle Control Room Diagnostics"
               >
                 <Settings className="w-4 h-4" />
               </button>
               <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-slate-800 to-slate-700 border border-slate-600/60 flex items-center justify-center text-amber-300 font-mono text-xs font-bold shadow-inner">
                 OP1
               </div>
+
+              {settingsOpen && (
+                <div className="absolute right-0 top-12 w-72 rounded-xl border border-slate-800 bg-[#090d16]/95 p-4 shadow-2xl backdrop-blur-xl font-mono text-xs space-y-3 z-50">
+                  <div className="border-b border-slate-800 pb-2 font-bold text-slate-200">
+                    CONTROL ROOM TELEMETRY
+                  </div>
+                  <div className="space-y-1.5 text-[11px]">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-400">ACTIVE TWIN:</span>
+                      <span className="text-cyan-300 font-bold truncate" title={activeGridName}>
+                        {activeGridName}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">REST API:</span>
+                      <span className={backendOnline ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
+                        {backendOnline ? "CONNECTED" : "OFFLINE"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">SCADA WS:</span>
+                      <span className="text-amber-300 font-bold">{wsStatus.toUpperCase()}</span>
+                    </div>
+                  </div>
+                  {onRefreshData && (
+                    <button
+                      onClick={() => {
+                        onRefreshData();
+                        setSettingsOpen(false);
+                      }}
+                      className="w-full py-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>SYNC GRID TELEMETRY</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

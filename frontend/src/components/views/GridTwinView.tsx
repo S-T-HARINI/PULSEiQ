@@ -15,7 +15,7 @@ import {
   CheckCircle2,
   AlertCircle,
 } from "lucide-react";
-import { CustomGridSummary, GridDetailResponse } from "@/types/api";
+import { CustomGridSummary, GridDetailResponse, GridNodeApi, GridSummaryApi, GridTelemetryMessage } from "@/types/api";
 import { pulseApi } from "@/lib/api";
 
 interface GridTwinViewProps {
@@ -25,6 +25,10 @@ interface GridTwinViewProps {
   isSimulating: boolean;
   onSimulate: () => void;
   activeGridId?: string;
+  activeGridName?: string;
+  gridSummary?: GridSummaryApi;
+  gridNodes?: GridNodeApi[];
+  telemetry?: GridTelemetryMessage | null;
   onGridActivated?: () => void;
 }
 
@@ -35,6 +39,10 @@ export const GridTwinView: React.FC<GridTwinViewProps> = ({
   isSimulating,
   onSimulate,
   activeGridId = "reference_demo_grid",
+  activeGridName = "50-BUS REGIONAL POWER POOL",
+  gridSummary,
+  gridNodes,
+  telemetry,
   onGridActivated,
 }) => {
   // Grid Studio Mode: "reference" | "custom"
@@ -56,6 +64,21 @@ export const GridTwinView: React.FC<GridTwinViewProps> = ({
     activeGridId === "reference_demo_grid" ||
     activeGridId === "pulseiq-digital-twin" ||
     !activeGridId;
+
+  const nameplateCapacityMw = gridNodes
+    ? gridNodes.reduce((sum, n) => {
+        if (n.type.includes("generator") || n.type.includes("plant") || n.type === "battery") {
+          return sum + (n.capacity_mw || 0);
+        }
+        return sum;
+      }, 0)
+    : 4850;
+  const activeLoadMw = telemetry?.total_demand ?? gridSummary?.total_demand_mw ?? 3780;
+  const spinningReserveMw = Math.round(nameplateCapacityMw - activeLoadMw);
+  const riskIdx = telemetry?.grid_risk_index ?? gridSummary?.grid_risk_index ?? 0.14;
+  const stabilityPct = Math.max(0, Math.min(100, (1 - riskIdx) * 100));
+  const contingenciesCount = telemetry?.affected_components?.length ?? gridSummary?.active_contingencies_count ?? 0;
+  const nodeCountDisplay = topologyNodes?.length ?? gridNodes?.length ?? 50;
 
   // Fetch list of custom grids
   const fetchCustomGrids = useCallback(async () => {
@@ -236,8 +259,8 @@ export const GridTwinView: React.FC<GridTwinViewProps> = ({
           {/* Reference Grid Sub-Header with Active State Action */}
           <div className="flex items-center justify-between px-2 text-xs font-mono">
             <div className="flex items-center gap-2">
-              <span className="text-slate-400">DEMONSTRATION TOPOLOGY:</span>
-              <span className="text-slate-200 font-bold">50-BUS REGIONAL POWER POOL</span>
+              <span className="text-slate-400">ACTIVE TOPOLOGY:</span>
+              <span className="text-slate-200 font-bold">{activeGridName} ({nodeCountDisplay} BUSES)</span>
             </div>
 
             {isReferenceActive ? (
@@ -282,15 +305,17 @@ export const GridTwinView: React.FC<GridTwinViewProps> = ({
               </div>
               <div className="flex justify-between pt-1">
                 <span className="text-slate-400">Nameplate Capacity:</span>
-                <span className="text-slate-100 font-bold">4,850 MW</span>
+                <span className="text-slate-100 font-bold">{Math.round(nameplateCapacityMw).toLocaleString()} MW</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Current Active Load:</span>
-                <span className="text-cyan-400 font-bold">3,780 MW</span>
+                <span className="text-cyan-400 font-bold">{Math.round(activeLoadMw).toLocaleString()} MW</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Available Spinning Reserve:</span>
-                <span className="text-emerald-400 font-bold">+1,070 MW</span>
+                <span className={`font-bold ${spinningReserveMw >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                  {spinningReserveMw >= 0 ? "+" : ""}{spinningReserveMw.toLocaleString()} MW
+                </span>
               </div>
             </div>
 
@@ -324,21 +349,27 @@ export const GridTwinView: React.FC<GridTwinViewProps> = ({
                   <ShieldCheck className="w-4 h-4 text-indigo-400" />
                   <span>N-1 RELIABILITY & STABILITY</span>
                 </span>
-                <span className="px-2 py-0.5 rounded-full text-[9px] bg-emerald-950/60 text-emerald-400 border border-emerald-500/30 font-bold">
-                  STABLE
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[9px] border font-bold ${
+                    contingenciesCount === 0
+                      ? "bg-emerald-950/60 text-emerald-400 border-emerald-500/30"
+                      : "bg-amber-950/60 text-amber-400 border-amber-500/30"
+                  }`}
+                >
+                  {contingenciesCount === 0 ? "STABLE" : "ALERT"}
                 </span>
               </div>
               <div className="flex justify-between pt-1">
                 <span className="text-slate-400">Grid Stability Index:</span>
-                <span className="text-slate-100 font-bold">98.6%</span>
+                <span className="text-slate-100 font-bold">{stabilityPct.toFixed(1)}%</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Active Contingencies:</span>
-                <span className="text-slate-100 font-bold">0 Outages</span>
+                <span className="text-slate-100 font-bold">{contingenciesCount} Outages</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Inertia Constant (H):</span>
-                <span className="text-amber-400 font-bold">4.82 s (Secure)</span>
+                <span className="text-slate-400">Battery Reserve SOC:</span>
+                <span className="text-amber-400 font-bold">{(telemetry?.battery_soc ?? gridSummary?.battery_soc ?? 78.5).toFixed(1)}%</span>
               </div>
             </div>
           </div>

@@ -604,14 +604,14 @@ export const GridTopologyFlow: React.FC<GridTopologyFlowProps> = ({
           <div>
             <div className="flex items-center gap-2">
               <h3 className="text-base font-bold text-slate-100 font-mono tracking-tight">
-                LIVE GRID TOPOLOGY TWIN (50-NODE ENTERPRISE NETWORK)
+                LIVE GRID TOPOLOGY TWIN ({nodes.length}-NODE NETWORK)
               </h3>
               <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                50 BUSES • 80+ LINES
+                {nodes.length} BUSES • {edges.length} LINES
               </span>
             </div>
             <p className="text-xs text-slate-400 font-sans mt-0.5">
-              Intricate 50-node digital twin network: 8 solar/wind plants, 8 base/peakers, 8 step-up & BESS buffers, 10 400kV bulk rings, 8 distribution feeders, and 8 critical hospital/AI/CBD loads.
+              Intricate {nodes.length}-node digital twin network with {edges.length} monitored transmission branches across generation, substations, storage, and critical loads.
             </p>
           </div>
         </div>
@@ -620,7 +620,7 @@ export const GridTopologyFlow: React.FC<GridTopologyFlowProps> = ({
         <div className="flex items-center gap-2.5 flex-wrap">
           <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs font-mono text-slate-300">
             <Layers className="w-3.5 h-3.5 text-cyan-400" />
-            <span>50 NODES | 80+ BRANCHES</span>
+            <span>{nodes.length} NODES | {edges.length} BRANCHES</span>
           </div>
 
           <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs font-mono text-slate-300">
