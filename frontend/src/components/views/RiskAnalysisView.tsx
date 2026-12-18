@@ -1,9 +1,28 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { pulseApi } from "@/lib/api";
-import { RiskAnalysisResponse } from "@/types/api";
-import { ShieldAlert, Play, RefreshCw, CheckCircle2, AlertOctagon, HeartPulse, Layers } from "lucide-react";
+import { GridResponse, RiskAnalysisResponse } from "@/types/api";
+import { ShieldAlert, Play, RefreshCw, CheckCircle2, AlertOctagon, HeartPulse, Layers, AlertTriangle, Activity } from "lucide-react";
+
+interface TargetOption {
+  id: string;
+  label: string;
+  group: "Transmission Lines" | "Grid Assets";
+}
+
+const DEFAULT_RISK_TARGETS: TargetOption[] = [
+  { id: "line-north-central-1", label: "Line North-Central 1 (400 kV Bulk Trunk)", group: "Transmission Lines" },
+  { id: "line-south-to-hospital", label: "Line South-to-Hospital (Critical Feeder)", group: "Transmission Lines" },
+  { id: "line-central-south-1", label: "Line Central-South Trunk", group: "Transmission Lines" },
+  { id: "line-solar-to-north", label: "Solar Farm Intertie (Desert PV)", group: "Transmission Lines" },
+  { id: "line-wind-to-central", label: "Wind Farm Intertie (Highland Wind)", group: "Transmission Lines" },
+  { id: "line-gas-to-north", label: "Gas Peaker Plant Transmission Line", group: "Transmission Lines" },
+  { id: "gen-gas-1", label: "Gas Turbine Peaker Plant (350 MW)", group: "Grid Assets" },
+  { id: "gen-solar-1", label: "Desert Sun Solar Array (140 MW)", group: "Grid Assets" },
+  { id: "gen-wind-1", label: "Highland Wind Generation Farm (95 MW)", group: "Grid Assets" },
+  { id: "sub-south-1", label: "South Primary Substation (Step-Down)", group: "Grid Assets" },
+];
 
 export const RiskAnalysisView: React.FC = () => {
   const [contingencyType, setContingencyType] = useState<string>("N-1");
@@ -11,74 +30,179 @@ export const RiskAnalysisView: React.FC = () => {
   const [iterations, setIterations] = useState<number>(1000);
   const [loading, setLoading] = useState(false);
   const [riskData, setRiskData] = useState<RiskAnalysisResponse | null>(null);
+  const [activeGrid, setActiveGrid] = useState<GridResponse | null>(null);
+  const [targetOptions, setTargetOptions] = useState<TargetOption[]>(DEFAULT_RISK_TARGETS);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+
+  const runRiskScan = useCallback(
+    async (cType: string, compId: string, mcIters: number, gridSnap?: GridResponse | null) => {
+      setLoading(true);
+      setFallbackNotice(null);
+      try {
+        const response = await pulseApi.analyzeRisk({
+          contingency_type: cType,
+          monte_carlo_iterations: mcIters,
+          failed_component_id: compId || undefined,
+        });
+        setRiskData(response);
+      } catch (err) {
+        setFallbackNotice(
+          `Backend risk engine unavailable (${(err as Error).message}). Showing local analytical contingency estimate.`
+        );
+        const isHospitalContingency =
+          compId === "line-south-to-hospital" || compId.includes("hospital");
+        const isCritical =
+          isHospitalContingency || cType === "extreme_weather" || cType === "N-k";
+        const calcRisk = isHospitalContingency
+          ? 0.85
+          : cType === "extreme_weather"
+          ? 0.62
+          : cType === "N-k"
+          ? 0.74
+          : 0.42;
+
+        setRiskData({
+          risk_index: calcRisk,
+          risk_level:
+            calcRisk >= 0.75
+              ? "critical"
+              : calcRisk >= 0.5
+              ? "high"
+              : calcRisk >= 0.25
+              ? "moderate"
+              : "low",
+          vulnerable_components: [
+            ...(compId
+              ? [
+                  {
+                    id: compId,
+                    name: compId,
+                    type: compId.startsWith("gen-")
+                      ? "generator"
+                      : compId.startsWith("sub-")
+                      ? "substation"
+                      : "transmission_line",
+                    impact: "tripped_contingency",
+                    utilization_or_loading: 0.0,
+                  },
+                ]
+              : []),
+            {
+              id: compId === "line-north-central-1" ? "line-central-south-1" : "line-north-central-1",
+              name:
+                compId === "line-north-central-1"
+                  ? "Central-South 115kV Trunk"
+                  : "North-Central 400kV Trunk",
+              type: "transmission_line",
+              impact: isCritical ? "overloaded" : "monitored",
+              utilization_or_loading: isCritical ? 94.2 : 78.5,
+            },
+          ],
+          affected_components: [],
+          critical_load_impact: {
+            critical_load_at_risk: isHospitalContingency,
+            critical_load_at_risk_mw: isHospitalContingency ? 45.0 : 0.0,
+            affected_critical_facilities: isHospitalContingency
+              ? ["Metro University Hospital & Trauma Center"]
+              : [],
+          },
+          contingency_results: {
+            contingency_type: cType,
+            failed_component: compId || null,
+          },
+          n1_analysis: {
+            n1_compliance_status: isCritical ? "warning" : "compliant",
+            n1_violations_count: isCritical ? 2 : 0,
+            monitored_elements_count: gridSnap?.edges?.length ?? 80,
+          },
+          cascading_failure_indicators: {
+            overload_propagation_probability: isCritical ? 0.35 : 0.05,
+            loss_of_load_probability_lolp: isCritical ? 0.045 : 0.008,
+            expected_energy_not_served_mwh: isHospitalContingency ? 45.0 : 0.0,
+          },
+          model_source: "frontend_fallback",
+          explanation: isHospitalContingency
+            ? `Outage of feeder ${compId} isolates critical hospital load. Emergency BESS and backup generation must be dispatched immediately.`
+            : `Contingency screening for ${compId || "baseline N-0"} evaluated across ${mcIters.toLocaleString()} Monte Carlo trials.`,
+          summary: {},
+          analyzed_at: new Date().toISOString(),
+        });
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+    const initRiskView = async () => {
+      let fetchedGrid: GridResponse | null = null;
+      let defaultTarget = "line-north-central-1";
+      try {
+        fetchedGrid = await pulseApi.getGridState();
+        if (!active) return;
+        setActiveGrid(fetchedGrid);
+
+        const edgeOpts: TargetOption[] = (fetchedGrid.edges || []).map((e) => ({
+          id: e.id,
+          label: `${e.id} (${e.source} -> ${e.target})`,
+          group: "Transmission Lines",
+        }));
+        const nodeOpts: TargetOption[] = (fetchedGrid.nodes || [])
+          .filter((n) => n.type !== "load" && n.type !== "critical_load")
+          .map((n) => ({
+            id: n.id,
+            label: `${n.name} (${n.capacity_mw} MW)`,
+            group: "Grid Assets",
+          }));
+
+        const combined = [...edgeOpts, ...nodeOpts];
+        if (combined.length > 0) {
+          setTargetOptions(combined);
+          if (!combined.some((o) => o.id === defaultTarget)) {
+            defaultTarget = combined[0].id;
+            setFailedComponent(defaultTarget);
+          }
+        }
+      } catch {
+        // Use default targets when offline
+      }
+
+      if (active) {
+        await runRiskScan("N-1", defaultTarget, 1000, fetchedGrid);
+      }
+    };
+
+    initRiskView();
+    return () => {
+      active = false;
+    };
+  }, [runRiskScan]);
 
   const handleRunRiskAnalysis = async () => {
-    setLoading(true);
-    try {
-      const response = await pulseApi.analyzeRisk({
-        contingency_type: contingencyType,
-        monte_carlo_iterations: iterations,
-        failed_component_id: failedComponent,
-      });
-      setRiskData(response);
-    } catch {
-      // Analytical fallback calculation
-      const isHospitalContingency = failedComponent === "line-south-to-hospital";
-      const isCritical = isHospitalContingency || contingencyType === "extreme_weather" || contingencyType === "N-k";
-      const calcRisk = isHospitalContingency ? 0.85 : contingencyType === "extreme_weather" ? 0.62 : contingencyType === "N-k" ? 0.74 : 0.42;
-
-      setRiskData({
-        risk_index: calcRisk,
-        risk_level: calcRisk >= 0.75 ? "critical" : calcRisk >= 0.5 ? "high" : calcRisk >= 0.25 ? "moderate" : "low",
-        vulnerable_components: [
-          {
-            id: failedComponent,
-            name: failedComponent,
-            type: failedComponent.startsWith("gen-") ? "generator" : failedComponent.startsWith("sub-") ? "substation" : "transmission_line",
-            impact: "tripped_contingency",
-            utilization_or_loading: 0.0,
-          },
-          {
-            id: failedComponent === "line-north-central-1" ? "line-central-south-1" : "line-north-central-1",
-            name: failedComponent === "line-north-central-1" ? "Central-South 115kV Trunk" : "North-Central 400kV Trunk",
-            type: "transmission_line",
-            impact: isCritical ? "overloaded" : "monitored",
-            utilization_or_loading: isCritical ? 94.2 : 78.5,
-          },
-        ],
-        affected_components: [],
-        critical_load_impact: {
-          critical_load_at_risk: isHospitalContingency,
-          critical_load_at_risk_mw: isHospitalContingency ? 45.0 : 0.0,
-          affected_critical_facilities: isHospitalContingency
-            ? ["Metro University Hospital & Trauma Center"]
-            : ["Metro General Hospital (Secure)", "City Water Pumping (Secure)"],
-        },
-        contingency_results: {},
-        n1_analysis: {
-          screened_branches: 148,
-          violations_found: isCritical ? 2 : 0,
-          max_overload_pct: isCritical ? 94.2 : 78.5,
-        },
-        cascading_failure_indicators: {
-          cascade_probability: isCritical ? 0.35 : 0.05,
-          propagation_depth: isCritical ? 2 : 1,
-        },
-        model_source: "analytical_fallback",
-        explanation: isHospitalContingency
-          ? "Outage of feeder line-south-to-hospital isolates Metro University Hospital. On-site backup generation and BESS must be dispatched immediately."
-          : `Contingency screening for ${failedComponent} executed across ${iterations.toLocaleString()} Monte Carlo trials. Power flow redistributed to parallel bulk corridors.`,
-        summary: { lolp: isCritical ? 0.045 : 0.001, eens_mwh: isHospitalContingency ? 45.0 : 0.0 },
-        analyzed_at: new Date().toISOString(),
-      });
-    } finally {
-      setLoading(false);
-    }
+    await runRiskScan(contingencyType, failedComponent, iterations, activeGrid);
   };
 
-  const isHospitalAtRisk =
-    riskData?.critical_load_impact?.critical_load_at_risk ||
-    failedComponent === "line-south-to-hospital";
+  const isHospitalAtRisk = Boolean(riskData?.critical_load_impact?.critical_load_at_risk);
+  const criticalNodes = (activeGrid?.nodes || []).filter((n) => n.type === "critical_load");
+  const affectedFacilities = riskData?.critical_load_impact?.affected_critical_facilities || [];
+  const batterySoc = activeGrid?.summary?.battery_soc ?? 78.5;
+
+  const monitoredElements =
+    Number(riskData?.n1_analysis?.monitored_elements_count ?? riskData?.n1_analysis?.screened_branches ?? activeGrid?.edges?.length ?? 0);
+  const n1Violations = Number(riskData?.n1_analysis?.n1_violations_count ?? 0);
+  const n1Status = String(riskData?.n1_analysis?.n1_compliance_status ?? (n1Violations > 0 ? "warning" : "compliant")).toUpperCase();
+
+  const cascadeProbPct = (
+    Number(riskData?.cascading_failure_indicators?.overload_propagation_probability ?? 0) * 100
+  ).toFixed(1);
+  const lolpPct = (
+    Number(riskData?.cascading_failure_indicators?.loss_of_load_probability_lolp ?? 0) * 100
+  ).toFixed(2);
+  const eensMwh = Number(
+    riskData?.cascading_failure_indicators?.expected_energy_not_served_mwh ?? 0
+  ).toFixed(1);
 
   return (
     <div className="space-y-6">
@@ -89,13 +213,22 @@ export const RiskAnalysisView: React.FC = () => {
             <ShieldAlert className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-black font-mono text-slate-100 uppercase tracking-tight">
                 AI GRID RISK & CONTINGENCY SCREENING
               </h1>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-500/10 text-rose-300 border border-rose-500/30 shadow-xs">
-                {riskData?.model_source === "ai_module" ? "REAL AI RISK SCORECARD" : "MONTE CARLO PROBABILISTIC"}
+                {riskData?.model_source === "ai_module"
+                  ? "REAL AI RISK SCORECARD"
+                  : riskData?.model_source === "service_fallback"
+                  ? "BACKEND RISK ENGINE"
+                  : "MONTE CARLO PROBABILISTIC"}
               </span>
+              {activeGrid?.name && (
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
+                  GRID: {activeGrid.name}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-400 font-sans mt-1 max-w-2xl font-normal">
               Stochastic N-1 and N-k contingency analysis, cascading failure propagation forecasting, and critical load security.
@@ -103,6 +236,13 @@ export const RiskAnalysisView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {fallbackNotice && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-2.5 text-xs font-mono text-amber-300 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>{fallbackNotice}</span>
+        </div>
+      )}
 
       {/* Main Grid Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -134,16 +274,25 @@ export const RiskAnalysisView: React.FC = () => {
                 onChange={(e) => setFailedComponent(e.target.value)}
                 className="w-full bg-slate-900/90 border border-slate-700/80 hover:border-slate-600 rounded-xl px-3.5 py-2.5 text-slate-200 focus:outline-none focus:border-rose-500 shadow-inner"
               >
-                <option value="line-north-central-1">Line North-Central 1 (400 kV Bulk Trunk)</option>
-                <option value="line-south-to-hospital">Line South-to-Hospital (Critical Feeder)</option>
-                <option value="line-central-south-1">Line Central-South Trunk</option>
-                <option value="line-solar-to-north">Solar Farm Intertie (Desert PV)</option>
-                <option value="line-wind-to-central">Wind Farm Intertie (Highland Wind)</option>
-                <option value="line-gas-to-north">Gas Peaker Plant Transmission Line</option>
-                <option value="gen-gas-1">Gas Turbine Peaker Plant (350 MW)</option>
-                <option value="gen-solar-1">Desert Sun Solar Array (140 MW)</option>
-                <option value="gen-wind-1">Highland Wind Generation Farm (95 MW)</option>
-                <option value="sub-south-1">South Primary Substation (Step-Down)</option>
+                <option value="">Baseline Grid Scan (No Forced Trip)</option>
+                <optgroup label="Transmission Lines">
+                  {targetOptions
+                    .filter((opt) => opt.group === "Transmission Lines")
+                    .map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                </optgroup>
+                <optgroup label="Grid Assets">
+                  {targetOptions
+                    .filter((opt) => opt.group === "Grid Assets")
+                    .map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                </optgroup>
               </select>
             </div>
 
@@ -256,7 +405,7 @@ export const RiskAnalysisView: React.FC = () => {
               >
                 <div className="flex items-center justify-between font-bold">
                   <span className={isHospitalAtRisk ? "text-rose-300" : "text-slate-200"}>
-                    Metro General Hospital & Trauma Center
+                    {affectedFacilities[0] || criticalNodes[0]?.name || "Metro General Hospital & Trauma Center"}
                   </span>
                   {isHospitalAtRisk ? (
                     <AlertOctagon className="w-4 h-4 text-rose-400 animate-pulse" />
@@ -266,28 +415,61 @@ export const RiskAnalysisView: React.FC = () => {
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed font-sans font-normal">
                   {isHospitalAtRisk
-                    ? "Critical feeder disconnected. 45.0 MW hospital load requires immediate emergency BESS / microgrid dispatch."
-                    : "Fed by Dual Redundant 220kV Feeders & NeoStorage BESS Backup."}
+                    ? `Critical feeder compromised. ${(riskData?.critical_load_impact?.critical_load_at_risk_mw ?? 45.0).toFixed(1)} MW critical load requires immediate BESS / backup dispatch.`
+                    : `Protected across ${Math.max(1, criticalNodes.length)} Tier-1 critical node(s) with redundant feeder paths.`}
                 </p>
                 <div
                   className={`font-bold text-[11px] pt-1 ${
                     isHospitalAtRisk ? "text-rose-400" : "text-emerald-400"
                   }`}
                 >
-                  {isHospitalAtRisk ? "Status: 45.0 MW AT RISK" : "Reliability: 99.999%"}
+                  {isHospitalAtRisk
+                    ? `Status: ${(riskData?.critical_load_impact?.critical_load_at_risk_mw ?? 45.0).toFixed(1)} MW AT RISK`
+                    : "Status: N-1 Protected"}
                 </div>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2 shadow-inner">
                 <div className="flex items-center justify-between text-slate-200 font-bold">
-                  <span>City Emergency Dispatch & Water Pumping</span>
+                  <span>{criticalNodes[1]?.name || "BESS Islanding & Reserve Buffer"}</span>
                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                 </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed font-sans font-normal">Microgrid Islanding Buffer armed with 84.5% Battery SOC.</p>
-                <div className="text-emerald-400 font-bold text-[11px] pt-1">Reliability: 99.998%</div>
+                <p className="text-[11px] text-slate-400 leading-relaxed font-sans font-normal">
+                  Microgrid islanding buffer armed with {batterySoc.toFixed(1)}% Battery SOC ({n1Status} N-1 status).
+                </p>
+                <div className="text-emerald-400 font-bold text-[11px] pt-1">
+                  {affectedFacilities.length > 1
+                    ? `${affectedFacilities.length} facilities flagged`
+                    : "Reserve Buffer Ready"}
+                </div>
               </div>
             </div>
           </div>
+
+          {/* Cascading & N-1 Probabilistic Strip */}
+          {riskData && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3.5 rounded-xl bg-[#090d16]/95 border border-slate-800/90 shadow-lg">
+                <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">N-1 COMPLIANCE</span>
+                <span className={`font-bold text-sm flex items-center gap-1.5 ${n1Violations > 0 ? "text-amber-400" : "text-emerald-400"}`}>
+                  <Activity className="w-3.5 h-3.5" />
+                  {n1Status} ({n1Violations})
+                </span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#090d16]/95 border border-slate-800/90 shadow-lg">
+                <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">CASCADE PROB</span>
+                <span className="text-amber-400 font-bold text-sm">{cascadeProbPct}%</span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#090d16]/95 border border-slate-800/90 shadow-lg">
+                <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">LOLP INDEX</span>
+                <span className="text-cyan-400 font-bold text-sm">{lolpPct}%</span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#090d16]/95 border border-slate-800/90 shadow-lg">
+                <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">EST. EENS</span>
+                <span className="text-rose-400 font-bold text-sm">{eensMwh} MWh</span>
+              </div>
+            </div>
+          )}
 
           {/* Vulnerable Components Ranking */}
           <div className="rounded-2xl border border-slate-800/90 bg-[#090d16]/95 p-6 shadow-2xl backdrop-blur-2xl space-y-5">
@@ -298,7 +480,7 @@ export const RiskAnalysisView: React.FC = () => {
               </div>
               {riskData?.n1_analysis && (
                 <span className="text-[10px] text-slate-400 font-mono">
-                  Screened: {String(riskData.n1_analysis.screened_branches || 50)} Elements
+                  Screened: {monitoredElements} Elements
                 </span>
               )}
             </div>
