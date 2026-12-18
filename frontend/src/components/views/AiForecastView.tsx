@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { pulseApi } from "@/lib/api";
 import { ForecastResponse } from "@/types/api";
 import {
@@ -14,32 +14,40 @@ import {
   ResponsiveContainer,
   Legend,
 } from "recharts";
-import { Cpu, RefreshCw, Sun, Wind, Flame, CloudSun, Gauge, Sparkles } from "lucide-react";
+import { Cpu, RefreshCw, Sun, Wind, Flame, TrendingUp, ArrowDownRight, Activity, AlertTriangle, Sparkles } from "lucide-react";
 
 export const AiForecastView: React.FC = () => {
   const [forecastType, setForecastType] = useState<"load" | "solar" | "wind">("load");
   const [horizon, setHorizon] = useState<number>(24);
   const [loading, setLoading] = useState<boolean>(false);
   const [forecastData, setForecastData] = useState<ForecastResponse | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
 
-  const fetchForecast = async (type: "load" | "solar" | "wind", hours: number) => {
+  const fetchForecast = useCallback(async (type: "load" | "solar" | "wind", hours: number) => {
     setLoading(true);
+    setFallbackNotice(null);
     try {
       const res = await pulseApi.getForecast({
         forecast_type: type,
         horizon_hours: hours,
       });
       setForecastData(res);
-    } catch {
+    } catch (err) {
+      setFallbackNotice(
+        `Backend forecast service unavailable (${(err as Error).message}). Showing local analytical curve.`
+      );
       // Fallback synthetic curve
-      const pts = Array.from({ length: 12 }, (_, i) => {
-        const hour = i * 2;
+      const pts = Array.from({ length: Math.min(hours, 24) }, (_, i) => {
+        const hour = Math.round((i / Math.max(1, Math.min(hours, 24) - 1)) * 23);
         const timeStr = `${hour.toString().padStart(2, "0")}:00`;
-        const base = type === "solar"
-          ? (i >= 3 && i <= 8 ? Math.sin((i - 2) * 0.5) * 850 : 0)
-          : type === "wind"
-          ? 500 + Math.sin(i * 0.8) * 200
-          : 3200 + Math.sin((i - 2) * 0.6) * 1400;
+        const base =
+          type === "solar"
+            ? hour >= 6 && hour <= 18
+              ? Math.sin(((hour - 6) / 12) * Math.PI) * 850
+              : 0
+            : type === "wind"
+            ? 500 + Math.sin(i * 0.6) * 200
+            : 3200 + Math.sin((hour - 6) * 0.35) * 900;
 
         return {
           timestamp: timeStr,
@@ -49,37 +57,58 @@ export const AiForecastView: React.FC = () => {
         };
       });
 
+      const vals = pts.map((p) => p.value_mw);
       setForecastData({
         forecast_type: type,
         horizon_hours: hours,
         values: pts,
-        peak_mw: type === "solar" ? 850 : type === "wind" ? 700 : 4600,
-        min_mw: type === "solar" ? 0 : type === "wind" ? 400 : 3200,
-        average_mw: type === "solar" ? 420 : type === "wind" ? 560 : 3900,
-        confidence_score: 0.94,
-        model_source: "analytical_service",
+        peak_mw: Math.max(...vals),
+        min_mw: Math.min(...vals),
+        average_mw: Math.round(vals.reduce((a, b) => a + b, 0) / vals.length),
+        confidence_score: 0.91,
+        model_source: "frontend_fallback",
         generated_at: new Date().toISOString(),
       });
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    fetchForecast("load", 24);
+  }, [fetchForecast]);
+
+  const formatTimestampLabel = (ts: string, hours: number) => {
+    if (!ts.includes("T")) return ts;
+    const [datePart, timePart] = ts.split("T");
+    const hhmm = timePart?.slice(0, 5) || ts;
+    if (hours > 24 && datePart) {
+      return `${datePart.slice(5)} ${hhmm}`;
+    }
+    return hhmm;
   };
 
-  const chartData = forecastData?.values?.map((pt) => ({
-    time: pt.timestamp.includes("T") ? pt.timestamp.split("T")[1]?.slice(0, 5) : pt.timestamp,
-    forecastMW: Math.round(pt.value_mw),
-    lowerBound: Math.round(pt.lower_bound_mw || pt.value_mw * 0.94),
-    upperBound: Math.round(pt.upper_bound_mw || pt.value_mw * 1.06),
-  })) || [
-    { time: "00:00", forecastMW: 3200, lowerBound: 3000, upperBound: 3400 },
-    { time: "04:00", forecastMW: 3050, lowerBound: 2880, upperBound: 3220 },
-    { time: "08:00", forecastMW: 3950, lowerBound: 3750, upperBound: 4150 },
-    { time: "12:00", forecastMW: 4400, lowerBound: 4200, upperBound: 4600 },
-    { time: "16:00", forecastMW: 4350, lowerBound: 4100, upperBound: 4580 },
-    { time: "18:00", forecastMW: 4600, lowerBound: 4350, upperBound: 4850 },
-    { time: "20:00", forecastMW: 4200, lowerBound: 3980, upperBound: 4420 },
-    { time: "22:00", forecastMW: 3600, lowerBound: 3400, upperBound: 3800 },
-  ];
+  const chartData =
+    forecastData?.values?.map((pt) => ({
+      time: formatTimestampLabel(pt.timestamp, horizon),
+      forecastMW: Math.round(pt.value_mw),
+      lowerBound: Math.round(pt.lower_bound_mw ?? pt.value_mw * 0.94),
+      upperBound: Math.round(pt.upper_bound_mw ?? pt.value_mw * 1.06),
+    })) || [];
+
+  const confidencePct = ((forecastData?.confidence_score ?? 0.94) * 100).toFixed(1);
+  const peakMw = forecastData ? Math.round(forecastData.peak_mw) : 0;
+  const minMw = forecastData ? Math.round(forecastData.min_mw) : 0;
+  const avgMw = forecastData ? Math.round(forecastData.average_mw) : 0;
+
+  const engineLabel =
+    forecastData?.model_source === "ai_module"
+      ? "XGBOOST + AUTOREGRESSIVE RESIDUALS"
+      : forecastData?.model_source === "service_fallback"
+      ? "BACKEND ANALYTICAL FORECASTER"
+      : forecastData?.model_source === "frontend_fallback"
+      ? "LOCAL ANALYTICAL FALLBACK"
+      : "XGBOOST FORECAST ENGINE";
 
   return (
     <div className="space-y-6">
@@ -90,16 +119,16 @@ export const AiForecastView: React.FC = () => {
             <Cpu className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-black font-mono text-slate-100 uppercase tracking-tight">
                 AI SPATIO-TEMPORAL FORECASTING SUITE
               </h1>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-cyan-500/10 text-cyan-300 border border-cyan-500/30 shadow-xs">
-                XGBOOST + AUTOREGRESSIVE RESIDUALS
+                {engineLabel}
               </span>
             </div>
             <p className="text-xs text-slate-400 font-sans mt-1 max-w-2xl font-normal">
-              High-accuracy 24h/168h predictive models for aggregate consumer demand, solar irradiance PV curves, and wind farm generation.
+              High-accuracy 24h-168h predictive models for aggregate consumer demand, solar irradiance PV curves, and wind farm generation.
             </p>
           </div>
         </div>
@@ -169,8 +198,24 @@ export const AiForecastView: React.FC = () => {
             <Wind className="w-3.5 h-3.5" />
             <span>WIND POWER</span>
           </button>
+
+          <button
+            onClick={() => fetchForecast(forecastType, horizon)}
+            disabled={loading}
+            className="p-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-cyan-300 transition-all cursor-pointer disabled:opacity-50"
+            title="Refresh Forecast"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin text-cyan-400" : ""}`} />
+          </button>
         </div>
       </div>
+
+      {fallbackNotice && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-2.5 text-xs font-mono text-amber-300 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>{fallbackNotice}</span>
+        </div>
+      )}
 
       {/* Main Forecast Chart Container */}
       <div className="rounded-2xl border border-slate-800/90 bg-[#090d16]/95 p-6 backdrop-blur-2xl shadow-[0_20px_50px_rgba(0,0,0,0.6)] space-y-4">
@@ -178,14 +223,18 @@ export const AiForecastView: React.FC = () => {
           <div className="flex items-center gap-2.5 text-slate-200 font-mono text-sm font-bold">
             <Sparkles className="w-4 h-4 text-cyan-400" />
             <span>
-              {forecastType === "load" ? "AGGREGATE GRID LOAD DEMAND (24-HOUR HORIZON)" : forecastType === "solar" ? "SOLAR PV GENERATION PROFILE" : "WIND KINETIC OUTPUT PROFILE"}
+              {forecastType === "load"
+                ? `AGGREGATE GRID LOAD DEMAND (${horizon}-HOUR HORIZON)`
+                : forecastType === "solar"
+                ? `SOLAR PV GENERATION PROFILE (${horizon}-HOUR HORIZON)`
+                : `WIND KINETIC OUTPUT PROFILE (${horizon}-HOUR HORIZON)`}
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs font-mono text-slate-400">CONFIDENCE:</span>
             <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-emerald-950/60 text-emerald-400 border border-emerald-500/30 shadow-xs">
-              94.8% (P10/P90 BOUNDS)
+              {confidencePct}% (P10/P90 BOUNDS)
             </span>
           </div>
         </div>
@@ -253,35 +302,52 @@ export const AiForecastView: React.FC = () => {
           )}
         </div>
 
-        {/* Exogenous Weather Parameters Bar */}
+        {/* Live Forecast Summary KPIs */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-4 border-t border-slate-800/80 font-mono text-xs">
           <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center gap-3.5 shadow-inner">
             <div className="p-2.5 rounded-lg bg-amber-500/10 text-amber-400 shadow-xs">
-              <CloudSun className="w-5 h-5" />
+              <TrendingUp className="w-5 h-5" />
             </div>
             <div>
-              <span className="text-slate-500 text-[10px] uppercase font-bold tracking-wider block">SOLAR IRRADIANCE</span>
-              <span className="text-slate-100 font-bold text-sm">840 W/m² <span className="text-xs text-amber-400 font-normal">(Clear Sky)</span></span>
+              <span className="text-slate-500 text-[10px] uppercase font-bold tracking-wider block">
+                PEAK {forecastType.toUpperCase()} ({horizon}H)
+              </span>
+              <span className="text-slate-100 font-bold text-sm">
+                {peakMw.toLocaleString()} MW{" "}
+                <span className="text-xs text-amber-400 font-normal">(Max)</span>
+              </span>
             </div>
           </div>
 
           <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center gap-3.5 shadow-inner">
             <div className="p-2.5 rounded-lg bg-cyan-500/10 text-cyan-400 shadow-xs">
-              <Wind className="w-5 h-5" />
+              <ArrowDownRight className="w-5 h-5" />
             </div>
             <div>
-              <span className="text-slate-500 text-[10px] uppercase font-bold tracking-wider block">WIND SPEED VECTOR</span>
-              <span className="text-slate-100 font-bold text-sm">11.4 m/s <span className="text-xs text-cyan-400 font-normal">(Optimal)</span></span>
+              <span className="text-slate-500 text-[10px] uppercase font-bold tracking-wider block">
+                MINIMUM BASELINE
+              </span>
+              <span className="text-slate-100 font-bold text-sm">
+                {minMw.toLocaleString()} MW{" "}
+                <span className="text-xs text-cyan-400 font-normal">(Valley)</span>
+              </span>
             </div>
           </div>
 
           <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center gap-3.5 shadow-inner">
             <div className="p-2.5 rounded-lg bg-emerald-500/10 text-emerald-400 shadow-xs">
-              <Gauge className="w-5 h-5" />
+              <Activity className="w-5 h-5" />
             </div>
             <div>
-              <span className="text-slate-500 text-[10px] uppercase font-bold tracking-wider block">MEAN ABSOLUTE ERROR</span>
-              <span className="text-emerald-400 font-bold text-sm">1.42% MAPE <span className="text-xs text-slate-400 font-normal">(Production)</span></span>
+              <span className="text-slate-500 text-[10px] uppercase font-bold tracking-wider block">
+                MEAN HORIZON OUTPUT
+              </span>
+              <span className="text-emerald-400 font-bold text-sm">
+                {avgMw.toLocaleString()} MW{" "}
+                <span className="text-xs text-slate-400 font-normal">
+                  ({forecastData?.values?.length ?? 0} pts)
+                </span>
+              </span>
             </div>
           </div>
         </div>
