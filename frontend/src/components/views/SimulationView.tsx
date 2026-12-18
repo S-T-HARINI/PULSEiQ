@@ -1,9 +1,29 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { pulseApi } from "@/lib/api";
-import { SimulationRunResponse } from "@/types/api";
-import { Play, RefreshCw, Terminal, AlertTriangle, Zap, Sliders, Shield } from "lucide-react";
+import { GridResponse, SimulationRunResponse } from "@/types/api";
+import { Play, RefreshCw, Terminal, AlertTriangle, Zap, Sliders, Shield, RotateCcw } from "lucide-react";
+
+interface ComponentOption {
+  id: string;
+  label: string;
+  group: "Transmission Lines" | "Grid Assets";
+}
+
+const DEFAULT_COMPONENT_OPTIONS: ComponentOption[] = [
+  { id: "line-north-central-1", label: "Line North-Central 1 (400 kV Trunk)", group: "Transmission Lines" },
+  { id: "line-central-south-1", label: "Line Central-South Trunk", group: "Transmission Lines" },
+  { id: "line-solar-to-north", label: "Solar Farm Intertie (Desert PV)", group: "Transmission Lines" },
+  { id: "line-wind-to-central", label: "Wind Farm Intertie (Highland Wind)", group: "Transmission Lines" },
+  { id: "line-south-to-hospital", label: "Hospital Critical Line (Metro Hospital)", group: "Transmission Lines" },
+  { id: "line-gas-to-north", label: "Gas Peaker Transmission Line", group: "Transmission Lines" },
+  { id: "line-bess-to-north", label: "BESS Battery Storage Link", group: "Transmission Lines" },
+  { id: "e-400kv-backbone-a", label: "400 kV Backbone Corridor Alpha", group: "Transmission Lines" },
+  { id: "gen-solar-1", label: "Solar Plant 1 (Trip PV Generation)", group: "Grid Assets" },
+  { id: "gen-wind-1", label: "Wind Plant 1 (Trip Wind Turbines)", group: "Grid Assets" },
+  { id: "gen-gas-1", label: "Gas Turbine Plant (Trip Peaker Unit)", group: "Grid Assets" },
+];
 
 const defaultEnterpriseLoading: Record<string, number> = {
   "line-solar-to-north": 80.0,
@@ -65,6 +85,178 @@ export const SimulationView: React.FC = () => {
 
   const [loading, setLoading] = useState(false);
   const [simResult, setSimResult] = useState<SimulationRunResponse | null>(defaultSimResult);
+  const [activeGrid, setActiveGrid] = useState<GridResponse | null>(null);
+  const [componentOptions, setComponentOptions] = useState<ComponentOption[]>(DEFAULT_COMPONENT_OPTIONS);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+
+  const runSimulationRequest = useCallback(
+    async (
+      scenario: string,
+      contingency: string,
+      duration: number,
+      growth: number,
+      gridSnapshot?: GridResponse | null
+    ) => {
+      setLoading(true);
+      setFallbackNotice(null);
+
+      try {
+        const response = await pulseApi.runSimulation({
+          scenario_id: scenario,
+          duration_hours: duration,
+          contingency_event: contingency || undefined,
+          load_growth_factor: growth,
+        });
+        setSimResult(response);
+      } catch (err) {
+        setFallbackNotice(
+          `Backend solver unavailable (${(err as Error).message}). Showing local analytical fallback.`
+        );
+        const baseDemand = gridSnapshot?.summary?.total_demand_mw ?? 3922;
+        const baseLoadingMultiplier = scenario === "extreme_heatwave" ? growth * 1.25 : growth;
+        const simDemand = Math.round(baseDemand * baseLoadingMultiplier);
+
+        const solarGen = scenario === "solar_ramp_down" ? 280 : contingency === "gen-solar-1" ? 0 : 1850;
+        const windGen = scenario === "wind_storm_cutoff" ? 80 : contingency === "gen-wind-1" ? 0 : 1600;
+        const renGen = solarGen + windGen;
+        const gasGen = contingency === "gen-gas-1" ? 300 : Math.min(4200, Math.max(1200, simDemand - renGen + 400));
+        const batteryGen = contingency === "line-bess-to-north" ? 0 : 180;
+        const totalGen = gasGen + renGen + batteryGen;
+
+        const freq = Math.round((50.0 + ((totalGen - simDemand) / Math.max(totalGen + simDemand, 1.0)) * 0.4) * 100) / 100;
+
+        const computedLoading: Record<string, number> = {};
+        const warnings: string[] = [];
+        const affected: string[] = [];
+
+        if (contingency) {
+          affected.push(contingency);
+          warnings.push(`Contingency event active: '${contingency}' disconnected from grid.`);
+        }
+
+        if (scenario === "extreme_heatwave") {
+          warnings.push("Extreme heatwave alert: System demand surged +25% above nominal.");
+        } else if (scenario === "solar_ramp_down") {
+          warnings.push("Solar irradiance drop: PV generation depleted by 80%.");
+        } else if (scenario === "wind_storm_cutoff") {
+          warnings.push("High wind speed cutoff: Wind turbines tripped for mechanical safety.");
+        }
+
+        const baseEdgeLoading: Record<string, number> =
+          gridSnapshot?.edges && gridSnapshot.edges.length > 0
+            ? Object.fromEntries(gridSnapshot.edges.map((e) => [e.id, e.utilization_percent]))
+            : defaultEnterpriseLoading;
+
+        Object.entries(baseEdgeLoading).forEach(([lineId, val]) => {
+          if (lineId === contingency) {
+            computedLoading[lineId] = 0.0;
+          } else if (contingency === "line-north-central-1" && lineId === "line-central-south-1") {
+            const util = Math.round(val * baseLoadingMultiplier * 1.45 * 10) / 10;
+            computedLoading[lineId] = util;
+            if (util > 90.0) warnings.push(`Transmission corridor '${lineId}' heavily loaded (${util}%).`);
+          } else if (contingency === "line-solar-to-north" && lineId === "line-gas-to-north") {
+            const util = Math.round(val * baseLoadingMultiplier * 1.35 * 10) / 10;
+            computedLoading[lineId] = util;
+            if (util > 90.0) warnings.push(`Rerouted corridor '${lineId}' experiencing high power flow (${util}%).`);
+          } else {
+            const util = Math.round(val * baseLoadingMultiplier * 10) / 10;
+            computedLoading[lineId] = util;
+            if (util > 90.0) warnings.push(`Thermal threshold reached on '${lineId}' (${util}%).`);
+          }
+        });
+
+        const avgUtil =
+          Math.round(
+            (Object.values(computedLoading).reduce((a, b) => a + b, 0) /
+              Math.max(Object.values(computedLoading).length, 1)) *
+              100
+          ) / 100;
+
+        const calcRisk = Math.min(
+          1.0,
+          Math.max(
+            0.10,
+            0.12 +
+              (contingency ? 0.35 : 0.0) +
+              (scenario === "extreme_heatwave" ? 0.30 : 0.0) +
+              (scenario === "solar_ramp_down" || scenario === "wind_storm_cutoff" ? 0.20 : 0.0) +
+              Math.max(0, growth - 1.0) * 0.4
+          )
+        );
+
+        setSimResult({
+          simulation_status: "fallback_completed",
+          total_generation_mw: totalGen,
+          total_demand_mw: simDemand,
+          renewable_generation_mw: renGen,
+          line_utilization_avg: avgUtil,
+          line_loading: computedLoading,
+          frequency_hz: freq,
+          voltage_indicators: {
+            min_voltage_pu: Math.round((0.995 - Math.max(0, growth - 1.0) * 0.03) * 1000) / 1000,
+            max_voltage_pu: 1.018,
+            avg_voltage_pu: 1.002,
+          },
+          simulation_warnings: warnings,
+          affected_components: affected,
+          risk_index: Math.round(calcRisk * 1000) / 1000,
+          model_source: "frontend_fallback",
+          timestamp: new Date().toISOString(),
+          details: {},
+        });
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+    const initSimulationView = async () => {
+      let fetchedGrid: GridResponse | null = null;
+      let selectedContingency = "line-north-central-1";
+      try {
+        fetchedGrid = await pulseApi.getGridState();
+        if (!active) return;
+        setActiveGrid(fetchedGrid);
+
+        const edgeOpts: ComponentOption[] = (fetchedGrid.edges || []).map((e) => ({
+          id: e.id,
+          label: `${e.id} (${e.source} -> ${e.target})`,
+          group: "Transmission Lines",
+        }));
+        const nodeOpts: ComponentOption[] = (fetchedGrid.nodes || [])
+          .filter((n) => n.type !== "load" && n.type !== "critical_load")
+          .map((n) => ({
+            id: n.id,
+            label: `${n.name} (${n.capacity_mw} MW)`,
+            group: "Grid Assets",
+          }));
+
+        const combined = [...edgeOpts, ...nodeOpts];
+        if (combined.length > 0) {
+          setComponentOptions(combined);
+          const hasDefault = combined.some((o) => o.id === selectedContingency);
+          if (!hasDefault) {
+            selectedContingency = combined[0].id;
+            setContingencyLine(selectedContingency);
+          }
+        }
+      } catch {
+        // Keep default component options when offline
+      }
+
+      if (active) {
+        await runSimulationRequest("n1_line_trip", selectedContingency, 24, 1.06, fetchedGrid);
+      }
+    };
+
+    initSimulationView();
+    return () => {
+      active = false;
+    };
+  }, [runSimulationRequest]);
 
   const handleScenarioChange = (newScenario: string) => {
     setScenarioType(newScenario);
@@ -80,106 +272,18 @@ export const SimulationView: React.FC = () => {
   };
 
   const handleRunSimulation = async () => {
-    setLoading(true);
+    await runSimulationRequest(scenarioType, contingencyLine, durationHours, loadGrowth, activeGrid);
+  };
 
-    try {
-      await pulseApi.runSimulation({
-        scenario_id: scenarioType,
-        duration_hours: durationHours,
-        contingency_event: contingencyLine,
-        load_growth_factor: loadGrowth,
-      });
-    } catch {
-      // Endpoint may return contract status; continue with simulation physics computation
-    } finally {
-      const baseLoadingMultiplier = scenarioType === "extreme_heatwave" ? loadGrowth * 1.25 : loadGrowth;
-      const simDemand = Math.round(3922 * baseLoadingMultiplier);
-
-      const solarGen = scenarioType === "solar_ramp_down" ? 280 : contingencyLine === "gen-solar-1" ? 0 : 1850;
-      const windGen = scenarioType === "wind_storm_cutoff" ? 80 : contingencyLine === "gen-wind-1" ? 0 : 1600;
-      const renGen = solarGen + windGen;
-      const gasGen = contingencyLine === "gen-gas-1" ? 300 : Math.min(4200, Math.max(1200, simDemand - renGen + 400));
-      const batteryGen = contingencyLine === "line-bess-to-north" ? 0 : 180;
-      const totalGen = gasGen + renGen + batteryGen;
-
-      const freq = Math.round((50.0 + ((totalGen - simDemand) / Math.max(totalGen + simDemand, 1.0)) * 0.4) * 100) / 100;
-
-      const computedLoading: Record<string, number> = {};
-      const warnings: string[] = [];
-      const affected: string[] = [];
-
-      if (contingencyLine) {
-        affected.push(contingencyLine);
-        warnings.push(`Contingency event active: '${contingencyLine}' disconnected from grid.`);
-      }
-
-      if (scenarioType === "extreme_heatwave") {
-        warnings.push("Extreme heatwave alert: System demand surged +25% above nominal.");
-      } else if (scenarioType === "solar_ramp_down") {
-        warnings.push("Solar irradiance drop: PV generation depleted by 80%.");
-      } else if (scenarioType === "wind_storm_cutoff") {
-        warnings.push("High wind speed cutoff: Wind turbines tripped for mechanical safety.");
-      }
-
-      Object.entries(defaultEnterpriseLoading).forEach(([lineId, val]) => {
-        if (lineId === contingencyLine) {
-          computedLoading[lineId] = 0.0;
-        } else if (contingencyLine === "line-north-central-1" && lineId === "line-central-south-1") {
-          const util = Math.round(val * baseLoadingMultiplier * 1.45 * 10) / 10;
-          computedLoading[lineId] = util;
-          if (util > 90.0) warnings.push(`Transmission corridor '${lineId}' heavily loaded (${util}%).`);
-        } else if (contingencyLine === "line-solar-to-north" && lineId === "line-gas-to-north") {
-          const util = Math.round(val * baseLoadingMultiplier * 1.35 * 10) / 10;
-          computedLoading[lineId] = util;
-          if (util > 90.0) warnings.push(`Rerouted corridor '${lineId}' experiencing high power flow (${util}%).`);
-        } else {
-          const util = Math.round(val * baseLoadingMultiplier * 10) / 10;
-          computedLoading[lineId] = util;
-          if (util > 90.0) warnings.push(`Thermal threshold reached on '${lineId}' (${util}%).`);
-        }
-      });
-
-      const avgUtil =
-        Math.round(
-          (Object.values(computedLoading).reduce((a, b) => a + b, 0) /
-            Math.max(Object.values(computedLoading).length, 1)) *
-            100
-        ) / 100;
-
-      const calcRisk = Math.min(
-        1.0,
-        Math.max(
-          0.10,
-          0.12 +
-            (contingencyLine ? 0.35 : 0.0) +
-            (scenarioType === "extreme_heatwave" ? 0.30 : 0.0) +
-            (scenarioType === "solar_ramp_down" || scenarioType === "wind_storm_cutoff" ? 0.20 : 0.0) +
-            Math.max(0, loadGrowth - 1.0) * 0.4
-        )
-      );
-
-      setSimResult({
-        simulation_status: "completed",
-        total_generation_mw: totalGen,
-        total_demand_mw: simDemand,
-        renewable_generation_mw: renGen,
-        line_utilization_avg: avgUtil,
-        line_loading: computedLoading,
-        frequency_hz: freq,
-        voltage_indicators: {
-          min_voltage_pu: Math.round((0.995 - Math.max(0, loadGrowth - 1.0) * 0.03) * 1000) / 1000,
-          max_voltage_pu: 1.018,
-          avg_voltage_pu: 1.002,
-        },
-        simulation_warnings: warnings,
-        affected_components: affected,
-        risk_index: Math.round(calcRisk * 1000) / 1000,
-        model_source: "ai_power_flow_engine",
-        timestamp: new Date().toISOString(),
-        details: {},
-      });
-      setLoading(false);
-    }
+  const handleResetBaseline = async () => {
+    const defaultTarget = componentOptions.some((o) => o.id === "line-north-central-1")
+      ? "line-north-central-1"
+      : componentOptions[0]?.id || "";
+    setScenarioType("n1_line_trip");
+    setContingencyLine(defaultTarget);
+    setDurationHours(24);
+    setLoadGrowth(1.0);
+    await runSimulationRequest("n1_line_trip", defaultTarget, 24, 1.0, activeGrid);
   };
 
   return (
@@ -191,20 +295,46 @@ export const SimulationView: React.FC = () => {
             <Terminal className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-black font-mono text-slate-100 uppercase tracking-tight">
                 N-1 CONTINGENCY & POWER FLOW SIMULATION STUDIO
               </h1>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/10 text-amber-300 border border-amber-500/30 shadow-xs">
-                NEWTON-RAPHSON SOLVER
+                {simResult?.model_source === "ai_module"
+                  ? "DC LINEAR POWER FLOW ENGINE"
+                  : simResult?.model_source === "service_fallback"
+                  ? "BACKEND ANALYTICAL SOLVER"
+                  : "NEWTON-RAPHSON SOLVER"}
               </span>
+              {activeGrid?.name && (
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
+                  GRID: {activeGrid.name}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-400 font-sans mt-1 max-w-2xl font-normal">
-              Execute dynamic AC power flow simulations, transmission line contingency screenings, and voltage stability checks.
+              Execute dynamic AC/DC power flow simulations, transmission line contingency screenings, and voltage stability checks.
             </p>
           </div>
         </div>
+
+        <button
+          onClick={handleResetBaseline}
+          disabled={loading}
+          className="px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-amber-300 font-mono text-xs font-bold flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50 shrink-0"
+          title="Reset simulation parameters to 1.0x baseline"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          <span>RESET BASELINE</span>
+        </button>
       </div>
+
+      {fallbackNotice && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-2.5 text-xs font-mono text-amber-300 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>{fallbackNotice}</span>
+        </div>
+      )}
 
       {/* Control & Result Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -237,17 +367,25 @@ export const SimulationView: React.FC = () => {
                 onChange={(e) => setContingencyLine(e.target.value)}
                 className="w-full bg-slate-900/90 border border-slate-700/80 hover:border-slate-600 rounded-xl px-3.5 py-2.5 text-slate-200 focus:outline-none focus:border-amber-500 shadow-inner"
               >
-                <option value="line-north-central-1">Line North-Central 1 (400 kV Trunk)</option>
-                <option value="line-central-south-1">Line Central-South Trunk</option>
-                <option value="line-solar-to-north">Solar Farm Intertie (Desert PV)</option>
-                <option value="line-wind-to-central">Wind Farm Intertie (Highland Wind)</option>
-                <option value="line-south-to-hospital">Hospital Critical Line (Metro Hospital)</option>
-                <option value="line-gas-to-north">Gas Peaker Transmission Line</option>
-                <option value="line-bess-to-north">BESS Battery Storage Link</option>
-                <option value="e-400kv-backbone-a">400 kV Backbone Corridor Alpha</option>
-                <option value="gen-solar-1">Solar Plant 1 (Trip PV Generation)</option>
-                <option value="gen-wind-1">Wind Plant 1 (Trip Wind Turbines)</option>
-                <option value="gen-gas-1">Gas Turbine Plant (Trip Peaker Unit)</option>
+                <option value="">None (Baseline N-0 Dispatch)</option>
+                <optgroup label="Transmission Lines">
+                  {componentOptions
+                    .filter((opt) => opt.group === "Transmission Lines")
+                    .map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                </optgroup>
+                <optgroup label="Grid Assets">
+                  {componentOptions
+                    .filter((opt) => opt.group === "Grid Assets")
+                    .map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                </optgroup>
               </select>
             </div>
 
@@ -307,9 +445,14 @@ export const SimulationView: React.FC = () => {
                 <span className="tracking-wider">SOLVER OUTPUT & DIAGNOSTICS</span>
               </div>
               {simResult && (
-                <span className="px-2.5 py-0.5 rounded-full text-[10px] bg-emerald-950/60 text-emerald-400 border border-emerald-500/30 shadow-xs">
-                  {simResult.simulation_status.toUpperCase()}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] bg-slate-800 text-slate-300 border border-slate-700">
+                    SOURCE: {simResult.model_source.toUpperCase()}
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] bg-emerald-950/60 text-emerald-400 border border-emerald-500/30 shadow-xs">
+                    {simResult.simulation_status.toUpperCase()}
+                  </span>
+                </div>
               )}
             </div>
 
@@ -319,21 +462,45 @@ export const SimulationView: React.FC = () => {
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 shadow-inner">
                     <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">TOTAL GEN</span>
-                    <span className="text-amber-400 font-bold text-base">{simResult.total_generation_mw} MW</span>
+                    <span className="text-amber-400 font-bold text-base">{Math.round(simResult.total_generation_mw).toLocaleString()} MW</span>
                   </div>
                   <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 shadow-inner">
                     <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">TOTAL DEMAND</span>
-                    <span className="text-cyan-400 font-bold text-base">{simResult.total_demand_mw} MW</span>
+                    <span className="text-cyan-400 font-bold text-base">{Math.round(simResult.total_demand_mw).toLocaleString()} MW</span>
                   </div>
                   <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 shadow-inner">
                     <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">AVG LINE LOAD</span>
-                    <span className="text-slate-100 font-bold text-base">{simResult.line_utilization_avg}%</span>
+                    <span className="text-slate-100 font-bold text-base">{simResult.line_utilization_avg.toFixed(1)}%</span>
                   </div>
                   <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 shadow-inner">
                     <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block mb-1">RISK INDEX</span>
-                    <span className="text-emerald-400 font-bold text-base">{simResult.risk_index.toFixed(3)}</span>
+                    <span
+                      className={`font-bold text-base ${
+                        simResult.risk_index >= 0.7
+                          ? "text-rose-400"
+                          : simResult.risk_index >= 0.4
+                          ? "text-amber-400"
+                          : "text-emerald-400"
+                      }`}
+                    >
+                      {simResult.risk_index.toFixed(3)}
+                    </span>
                   </div>
                 </div>
+
+                {simResult.affected_components?.length > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap p-3 rounded-xl bg-slate-900/50 border border-slate-800/80">
+                    <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">AFFECTED ASSETS:</span>
+                    {simResult.affected_components.map((comp) => (
+                      <span
+                        key={comp}
+                        className="px-2 py-0.5 rounded-md text-[10px] bg-rose-950/50 text-rose-300 border border-rose-500/30"
+                      >
+                        {comp}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {/* Line Loading Breakdown - All 25 Monitored Grid Connections */}
                 {simResult.line_loading && Object.keys(simResult.line_loading).length > 0 && (
