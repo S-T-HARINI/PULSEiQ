@@ -417,3 +417,5 @@ For in-depth implementation details, mathematical formulations, and component sp
 - **Backend Service & API**: [backend/README.md](backend/README.md)
 - **Frontend Dashboard**: [frontend/README.md](frontend/README.md)
 - **Data Architecture**: [data/README.md](data/README.md)
+- ##Co-Authored by 
+Sai Chandini
